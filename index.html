@@ -965,7 +965,7 @@ function mapWtnRowToCamel(row) { return row ? ({
 // Which build this is. Updated by hand each time the file is handed over, so
 // "is this deployed?" is answerable at a glance instead of by guesswork — the
 // service worker caches hard and a stale build looks exactly like a bug.
-const BUILD_STAMP = '2026-12-04 15:15';
+const BUILD_STAMP = '2026-12-04 15:25';
 try { window.BUILD_STAMP = BUILD_STAMP; } catch (e) { /* no window yet */ }
 
 // Several jobs and quotes can be mounted at once (minimised forms stay
@@ -19625,11 +19625,17 @@ const handleCreateInvoice = async (jobToInvoice) => {
       const clean = (v) => String(v || '').replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
       const desc = clean(item.description) || clean(item.product_name || item.productName || item.name || item.sage_product_name)
         || (jobToInvoice.jobType ? jobToInvoice.jobType + ' service' : 'Service');
+      // Money to Sage as numbers rounded to 2dp: 507.24 x 94.70 x 0.2 gives
+      // 9607.125600000001 in floating point, which Sage refuses (and blames
+      // the description for).
+      const r2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
+      const qty = Number(item.quantity) || 1;
+      const price = r2(item.customer_price || item.unit_price || 0);
       const line = {
           description: desc,
-          quantity: item.quantity || 1,
-          unit_price: item.customer_price || item.unit_price || 0,
-          tax_amount: (item.customer_price || item.unit_price || 0) * (item.quantity || 1) * 0.20,
+          quantity: qty,
+          unit_price: price,
+          tax_amount: r2(price * qty * 0.20),
           tax_rate_id: item.tax_code === 'T1' ? 'GB_STANDARD' : 'GB_ZERO',
           ledger_account_id: item.sales_ledger_account || 'dc4b88bb472b11e9aac702d5719f235e'
       };
@@ -19647,9 +19653,9 @@ const handleCreateInvoice = async (jobToInvoice) => {
   })
   : [{  // Fallback remains the same
       description: `${jobToInvoice.jobType} - ${jobToInvoice.wasteType || jobToInvoice.aggregateType || ''}`,
-      quantity: jobToInvoice.quantity,
-      unit_price: jobToInvoice.customerUnitPrice,
-      tax_amount: jobToInvoice.customerUnitPrice * jobToInvoice.quantity * 0.20,
+      quantity: Number(jobToInvoice.quantity) || 1,
+      unit_price: Math.round((Number(jobToInvoice.customerUnitPrice) || 0) * 100) / 100,
+      tax_amount: Math.round((Number(jobToInvoice.customerUnitPrice) || 0) * (Number(jobToInvoice.quantity) || 1) * 0.20 * 100) / 100,
       tax_rate_id: 'GB_STANDARD',
       ledger_account_id: 'dc4b88bb472b11e9aac702d5719f235e'
   }];
