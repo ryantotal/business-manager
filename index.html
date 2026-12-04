@@ -965,7 +965,7 @@ function mapWtnRowToCamel(row) { return row ? ({
 // Which build this is. Updated by hand each time the file is handed over, so
 // "is this deployed?" is answerable at a glance instead of by guesswork — the
 // service worker caches hard and a stale build looks exactly like a bug.
-const BUILD_STAMP = '2026-11-19 14:30';
+const BUILD_STAMP = '2026-12-04 15:10';
 try { window.BUILD_STAMP = BUILD_STAMP; } catch (e) { /* no window yet */ }
 
 // Several jobs and quotes can be mounted at once (minimised forms stay
@@ -19620,8 +19620,12 @@ const handleCreateInvoice = async (jobToInvoice) => {
       // Use the stored sage_line_items for invoice line items
       const lineItems = jobToInvoice.lineItems && jobToInvoice.lineItems.length > 0
   ? jobToInvoice.lineItems.map(item => {
+      // Sage refuses a line with no description ("This field is required"),
+      // so fall back through everything that names the line before giving up.
+      const desc = String(item.description || item.product_name || item.productName || item.name || item.sage_product_name || '').trim()
+        || (jobToInvoice.jobType ? jobToInvoice.jobType + ' service' : 'Service');
       const line = {
-          description: item.description || item.product_name,
+          description: desc,
           quantity: item.quantity || 1,
           unit_price: item.customer_price || item.unit_price || 0,
           tax_amount: (item.customer_price || item.unit_price || 0) * (item.quantity || 1) * 0.20,
@@ -34601,8 +34605,16 @@ const SageAPI = {
     });
     
     if (!response.ok) {
-        const error = await response.json();
-        throw new Error(error.error || `HTTP error! status: ${response.status}`);
+        // Sage explains a refusal in its body: a list of {$message, $source}.
+        // Put that in the error so the person sees the reason, not a number.
+        let error = null, text = '';
+        try { text = await response.text(); error = JSON.parse(text); } catch (e) {}
+        const sageMsgs = Array.isArray(error) ? error : (error && Array.isArray(error.errors) ? error.errors : (error && Array.isArray(error.sage) ? error.sage : null));
+        if (sageMsgs && sageMsgs.length) {
+            const parts = sageMsgs.map(m => (m.$message || m.message || JSON.stringify(m)) + (m.$source ? ' (' + m.$source + ')' : ''));
+            throw new Error('Sage refused it: ' + parts.join('; '));
+        }
+        throw new Error((error && (error.error || error.message)) || (text && text.length < 300 ? text : '') || `HTTP error! status: ${response.status}`);
     }
     
     return response.json();
