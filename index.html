@@ -965,7 +965,7 @@ function mapWtnRowToCamel(row) { return row ? ({
 // Which build this is. Updated by hand each time the file is handed over, so
 // "is this deployed?" is answerable at a glance instead of by guesswork — the
 // service worker caches hard and a stale build looks exactly like a bug.
-const BUILD_STAMP = '2026-12-04 15:10';
+const BUILD_STAMP = '2026-12-04 15:15';
 try { window.BUILD_STAMP = BUILD_STAMP; } catch (e) { /* no window yet */ }
 
 // Several jobs and quotes can be mounted at once (minimised forms stay
@@ -19622,7 +19622,8 @@ const handleCreateInvoice = async (jobToInvoice) => {
   ? jobToInvoice.lineItems.map(item => {
       // Sage refuses a line with no description ("This field is required"),
       // so fall back through everything that names the line before giving up.
-      const desc = String(item.description || item.product_name || item.productName || item.name || item.sage_product_name || '').trim()
+      const clean = (v) => String(v || '').replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+      const desc = clean(item.description) || clean(item.product_name || item.productName || item.name || item.sage_product_name)
         || (jobToInvoice.jobType ? jobToInvoice.jobType + ' service' : 'Service');
       const line = {
           description: desc,
