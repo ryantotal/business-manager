@@ -965,7 +965,7 @@ function mapWtnRowToCamel(row) { return row ? ({
 // Which build this is. Updated by hand each time the file is handed over, so
 // "is this deployed?" is answerable at a glance instead of by guesswork — the
 // service worker caches hard and a stale build looks exactly like a bug.
-const BUILD_STAMP = '2026-12-04 15:25';
+const BUILD_STAMP = '2026-12-04 15:35';
 try { window.BUILD_STAMP = BUILD_STAMP; } catch (e) { /* no window yet */ }
 
 // Several jobs and quotes can be mounted at once (minimised forms stay
@@ -19746,7 +19746,25 @@ const invoiceData = {
       console.log('=== FULL INVOICE DATA BEING SENT TO SAGE ===');
 console.log(JSON.stringify(invoiceData, null, 2));
       console.log('Creating invoice in Sage...');
-      const invoice = await window.SageAPI.createDraftInvoice(invoiceData);
+      let invoice;
+      try {
+        invoice = await window.SageAPI.createDraftInvoice(invoiceData);
+      } catch (firstErr) {
+        // Sage reports a product/service it cannot resolve as "description is
+        // required", which is nonsense when every line has one. The ledger
+        // account already says where the money goes, so send the lines again
+        // without the item ids rather than fail.
+        const hasIds = (invoiceData.sales_invoice.invoice_lines || []).some(l => l.product_id || l.service_id);
+        if (hasIds && /description/i.test(firstErr.message || '')) {
+          console.warn('[Sage] refused with the item ids on the lines; retrying without them:', firstErr.message);
+          const retry = { sales_invoice: { ...invoiceData.sales_invoice,
+            invoice_lines: invoiceData.sales_invoice.invoice_lines.map(l => { const c = { ...l }; delete c.product_id; delete c.service_id; return c; }) } };
+          invoice = await window.SageAPI.createDraftInvoice(retry);
+          logAudit(user, 'sage_invoice_sent_without_items', 'job', jobToInvoice.id, jobToInvoice.jobNumber, { reason: firstErr.message });
+        } else {
+          throw firstErr;
+        }
+      }
       
       // DEBUG: Log the full response
       console.log('Sage API Response:', invoice);
