@@ -976,7 +976,7 @@ function mapWtnRowToCamel(row) { return row ? ({
 // Which build this is. Updated by hand each time the file is handed over, so
 // "is this deployed?" is answerable at a glance instead of by guesswork — the
 // service worker caches hard and a stale build looks exactly like a bug.
-const BUILD_STAMP = '2026-12-21 13:50';
+const BUILD_STAMP = '2026-12-21 14:30';
 try { window.BUILD_STAMP = BUILD_STAMP; } catch (e) { /* no window yet */ }
 
 // Several jobs and quotes can be mounted at once (minimised forms stay
@@ -18028,7 +18028,10 @@ const AskPanel = ({ user, hasPermission, onClose }) => {
         if (a.type === 'create_job' && !can('jobs:create')) { a.state = 'denied'; a.note = 'Your account cannot create jobs.'; }
         if (a.type === 'job_change' && !can('jobs:update')) { a.state = 'denied'; a.note = 'Your account cannot change jobs.'; }
       });
-      actions.filter(a => a.type === 'create_job' && a.state !== 'denied').forEach(a => { try { if (window.twsOpenNewJobPrefilled) window.twsOpenNewJobPrefilled(a); } catch (e) { console.warn('[ask] could not open the job form', e); } });
+      const toOpen = actions.filter(a => a.type === 'create_job' && a.state !== 'denied');
+      toOpen.forEach(a => { try { if (window.twsOpenNewJobPrefilled) window.twsOpenNewJobPrefilled(a); else throw new Error('form opener missing'); } catch (e) { console.warn('[ask] could not open the job form', e); a.state = 'failed'; a.note = 'Could not open the job form: ' + (e.message || e); } });
+      // Step aside so the form is in front; the thread is kept and comes back with the Ask button.
+      if (toOpen.some(a => a.state !== 'failed')) setTimeout(() => { try { onClose(); } catch (e) {} }, 600);
       setMessages(prev => prev.concat([{ role: 'assistant', content: result.answer || '(no answer)', queries: result.queries || [], actions: actions.map(a => ({ ...a, state: a.state || (a.type === 'create_job' ? 'opened' : 'pending') })) }]));
     } catch (e) {
       setMessages(prev => prev.concat([{ role: 'assistant', content: 'Could not answer: ' + (e.message || e), error: true }]));
@@ -18085,9 +18088,8 @@ const AskPanel = ({ user, hasPermission, onClose }) => {
   ];
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end">
-      <div className="absolute inset-0 bg-black bg-opacity-30" onClick={onClose} />
-      <div className="tws-ask relative bg-white w-full sm:max-w-xl h-full shadow-2xl flex flex-col">
+    <div className="fixed inset-y-0 right-0 z-40 flex justify-end pointer-events-none">
+      <div className="tws-ask pointer-events-auto relative bg-white w-full sm:max-w-xl h-full shadow-2xl border-l border-gray-200 flex flex-col">
         <style>{`.tws-ask-table{border-collapse:collapse;margin:6px 0;font-size:13px}.tws-ask-table th,.tws-ask-table td{border:1px solid #e5e7eb;padding:4px 8px;text-align:left}.tws-ask-table th{background:#f3f4f6;font-weight:600}`}</style>
         <div className="px-4 py-3 border-b border-gray-200 flex items-center justify-between">
           <div>
@@ -18115,7 +18117,7 @@ const AskPanel = ({ user, hasPermission, onClose }) => {
                 {m.actions && m.actions.map((a, ai) => (
                   <div key={ai} className={'tws-ask-action mt-2 rounded-lg border p-2.5 text-xs ' + (a.state === 'done' ? 'bg-green-50 border-green-200' : a.state === 'failed' ? 'bg-red-50 border-red-200' : 'bg-amber-50 border-amber-200')}>
                     <div className="font-semibold text-gray-900 text-sm">{a.summary || (a.type === 'create_job' ? 'New job' : 'Change ' + a.job_number)}</div>
-                    {a.type === 'create_job' ? (a.state === 'denied' ? <p className="mt-1 text-red-700">{a.note}</p> :
+                    {a.type === 'create_job' ? ((a.state === 'denied' || a.state === 'failed') ? <p className="mt-1 text-red-700">{a.note}</p> :
                       <div className="mt-1 text-gray-700">
                         <p>{a.customer_name} · {a.job_type} · {a.job_date}{a.site_postcode ? ' · ' + a.site_postcode : ''}{a.supplier_name ? ' · ' + a.supplier_name : ''}</p>
                         <ul className="list-disc pl-4 mt-1">{(a.lines || []).map((l, k) => <li key={k}>{l.quantity} {l.unit || ''} {l.product_name}{l.customer_price ? ' @ £' + l.customer_price : ''}</li>)}</ul>
@@ -28834,7 +28836,7 @@ window.twsOpenNewJobPrefilled = (a) => {
     id: 'ask-' + Date.now() + '-' + i,
     product_name: l.product_name || '', description: l.description || l.product_name || '',
     quantity: Number(l.quantity) || 1, unit: l.unit || 'each',
-    customer_price: Number(l.customer_price) || 0, unit_price: Number(l.unit_price) || 0,
+    customer_price: Number(l.customer_price) || 0, supplier_price: Number(l.supplier_price != null ? l.supplier_price : l.unit_price) || 0, unit_price: Number(l.supplier_price != null ? l.supplier_price : l.unit_price) || 0,
     supplier_name: l.supplier_name || a.supplier_name || '', ewc_code: l.ewc_code || '', code: '',
   }));
   const supplierNames = Array.from(new Set(lines.map(l => l.supplier_name).filter(Boolean)));
@@ -28850,11 +28852,14 @@ window.twsOpenNewJobPrefilled = (a) => {
 // Ask: apply a confirmed change to a job.
 window.twsApplyJobChange = async (a) => {
   const num = String(a.job_number || '').trim();
-  const { data: row, error: fErr } = await window.supabase.from('jobs').select('id, job_number, notes, status, is_completed, is_cancelled').eq('job_number', num).maybeSingle();
+  const { data: row, error: fErr } = await window.supabase.from('jobs').select('id, job_number, notes, status, is_completed, is_cancelled, invoice_number').eq('job_number', num).maybeSingle();
   if (fErr) throw fErr;
   if (!row) throw new Error('Job ' + num + ' was not found.');
   const c = a.changes || {};
   const patch = {};
+  if (row.invoice_number && ['quantity', 'job_date', 'supplier_name', 'site_address1', 'site_postcode'].some(k => c[k] !== undefined)) {
+    if (!confirm('Job ' + num + ' has already been invoiced (' + row.invoice_number + '). Change it anyway?')) throw new Error('Not changed \u2014 the job is invoiced.');
+  }
   for (const k of ['customer_po', 'job_date', 'collection_date', 'supplier_name', 'haulier_name', 'site_address1', 'site_postcode', 'quantity', 'status']) if (c[k] !== undefined && c[k] !== null && c[k] !== '') patch[k] = c[k];
   if (c.is_completed === true) { patch.is_completed = true; patch.status = 'COMPLETED'; }
   if (c.is_completed === false) { patch.is_completed = false; if (!c.status) patch.status = 'CONFIRMED'; }
