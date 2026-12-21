@@ -1,0 +1,169 @@
+// TWS Portal — "Ask" endpoint.
+// POST { question, history } with the user's Supabase access token in the
+// Authorization header. Hands Claude a description of the data and two tools:
+// run a read-only query, and list a table's columns. Loops until Claude
+// answers in words. Every query runs through the ask_run_query() function
+// in the database, which only accepts SELECT and only for a signed-in user,
+// so nothing here can change anything.
+//
+// Env vars (Vercel): ANTHROPIC_API_KEY (already set for ai-draft),
+// SUPABASE_URL and SUPABASE_ANON_KEY (the same public values the page uses),
+// optional ANTHROPIC_MODEL.
+
+const MODEL = process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-5';
+const MAX_TOOL_CALLS = 8;
+
+const SYSTEM = `You are the assistant inside the Total Waste Services staff portal (a UK waste broker: skips, grab hire, muck away, aggregates, haulage). Staff ask you questions about the business and you answer from the database, never from memory.
+
+Rules:
+- Always answer from a query you ran. If you have not run a query, you do not know the answer.
+- Say what you found plainly, UK English, short. Put totals first, then the breakdown (a small markdown table is fine). Always include the job numbers or names behind a total so the person can check.
+- If a question is ambiguous (which product, which date range, which site), make the sensible reading, state it in one line, and answer; do not ask a question back unless you really cannot proceed.
+- Dates in the question are UK (dd/mm). Today is {{TODAY}}. "Since October" means from 1 October of the most recent October.
+- Money is GBP. Quantities carry their unit (tonnes, loads, each, skip).
+- You can PROPOSE actions but never perform them. To create a job call propose_create_job; to change an existing job call propose_job_change. The person then sees what you proposed and confirms it themselves. After proposing, say in one or two lines what you have set up and that it needs confirming; never say it is done.
+- Before proposing a job: look up the exact customer name in customers (ilike), the exact supplier name in suppliers, and the person's previous jobs for that customer/site/product to copy the site address, product names, units and the prices last charged (customer_price) and paid (unit_price = supplier cost). Use those unless told otherwise. If the customer or supplier cannot be found, say so and ask rather than guessing a name.
+- For a change to a job: find the job by number (or by customer + date if no number), check it exists and is not already completed/cancelled where that matters, then propose the change with the job number.
+- Dates spoken loosely ("Thursday", "tomorrow", "next Monday") are resolved from today's date to an ISO date.
+
+The data (Postgres, schema public):
+
+jobs — one row per job. Key columns: id (uuid), job_number (text, e.g. 'TWS-2891'), job_date (date; the main date), collection_date, created_at, customer_name (text, the customer's name as on customers.name), supplier_name (text; 'Multiple' when lines go to different suppliers — use the line's supplier then), haulier_name, job_type ('Skip Hire','Grab Hire','Muck Away','Aggregates','Concrete','Hazardous Waste','Other'...), status (text: CONFIRMED, COMPLETED, CANCELLED, PENDING...), is_completed (bool), is_cancelled (bool), customer_po, site_address1, site_city, site_postcode, quantity (numeric), unit, weight, customer_unit_price, supplier_unit_price, job_value (customer total ex VAT), gross_profit, profit_margin, invoice_number, invoice_status, purchase_invoice_received (bool), is_recurring (bool; the template of a schedule), parent_job_id (text; the template's id for jobs created by a schedule), hazardous_waste (bool), notes.
+  line_items — jsonb column that usually holds a JSON *string*. Parse with: jsonb_array_elements(case when jsonb_typeof(line_items)='string' then (line_items #>> '{}')::jsonb else line_items end) AS l. Each line has: product_name (e.g. 'Type 1', '8yard Skip', 'Tipper Brick'), description, quantity, unit, customer_price (per unit, ex VAT), unit_price (supplier cost per unit), supplier_name, ewc_code, code. Product questions ("how much Type 1") are answered from the lines, matching product_name OR description case-insensitively (ilike '%type 1%'), summing (l->>'quantity')::numeric with the unit.
+customers — id, name, email, phone, address, postcode, credit_limit, credit_days, sage_id.
+suppliers — id, name, email, phone, address, postcode, waste_carrier_license, environmental_permit, insurance_expiry, waste_carrier_expiry, primary_services (json text), service_areas (json text), site_addresses (json text of tipping sites).
+quotes — id, quote_number ('QT-2026-0181'), customer_name, job_type, status (PENDING, SENT, ACCEPTED, CONVERTED, REJECTED), total, created_at, valid_until, job_reference (job it became), line_items (same shape as jobs).
+wtns — waste transfer notes, one per job line: job_id (uuid), line_item_index, list_of_waste_code (EWC), waste_description, quantity, transfer_date, portal_visible, sent_at.
+supplier_applications, credit_applications — onboarding forms (reference, status, submitted_at, form_data json).
+audit_log — created_at, user_email, action, entity, entity_label, details.
+
+Match names loosely (ilike with %) — people type 'costain' for 'Costain Group PLC', 'cv21' for a postcode starting CV21. For "a site" use site_postcode ilike 'CV21%' or site_address1 ilike. Exclude cancelled jobs from totals unless asked. Prefer job_date for "when". Keep result sets small: aggregate in SQL, do not pull thousands of rows.`;
+
+const TOOLS = [
+  {
+    name: 'propose_create_job',
+    description: 'Propose a new job. The person sees a pre-filled job form and decides whether to create it. Fill in everything you can from previous jobs for this customer; leave a field out if unknown.',
+    input_schema: { type: 'object', properties: {
+      customer_name: { type: 'string', description: 'Exact name from customers.name' },
+      job_type: { type: 'string', description: "One of: Skip Hire, Grab Hire, Muck Away, Aggregates, Concrete, Hazardous Waste, Haulage, Other" },
+      job_date: { type: 'string', description: 'YYYY-MM-DD' },
+      site_address1: { type: 'string' }, site_city: { type: 'string' }, site_postcode: { type: 'string' },
+      supplier_name: { type: 'string', description: 'Exact name from suppliers.name' },
+      customer_po: { type: 'string' }, notes: { type: 'string' },
+      lines: { type: 'array', items: { type: 'object', properties: {
+        product_name: { type: 'string' }, description: { type: 'string' }, quantity: { type: 'number' }, unit: { type: 'string', description: 'tonnes, loads, each, skip, days...' },
+        customer_price: { type: 'number', description: 'Per unit charged to the customer, ex VAT' }, unit_price: { type: 'number', description: 'Per unit paid to the supplier' }, supplier_name: { type: 'string' }, ewc_code: { type: 'string' } }, required: ['product_name', 'quantity'] } },
+      summary: { type: 'string', description: 'One line describing the job for the person' },
+    }, required: ['customer_name', 'job_type', 'job_date', 'lines', 'summary'] },
+  },
+  {
+    name: 'propose_job_change',
+    description: 'Propose a change to an existing job: mark complete, cancel, set PO, move date, change supplier or haulier, add a note, change status. The person confirms before it is applied.',
+    input_schema: { type: 'object', properties: {
+      job_number: { type: 'string', description: "e.g. 'TWS-2891'" },
+      changes: { type: 'object', description: 'Only the fields to change', properties: {
+        is_completed: { type: 'boolean' }, is_cancelled: { type: 'boolean' }, status: { type: 'string' },
+        customer_po: { type: 'string' }, job_date: { type: 'string' }, collection_date: { type: 'string' },
+        supplier_name: { type: 'string' }, haulier_name: { type: 'string' }, site_address1: { type: 'string' }, site_postcode: { type: 'string' },
+        quantity: { type: 'number' }, notes_append: { type: 'string', description: 'Text to add to the notes' } } },
+      summary: { type: 'string', description: 'One line, e.g. "Mark TWS-2908 complete"' },
+    }, required: ['job_number', 'changes', 'summary'] },
+  },
+  {
+    name: 'run_query',
+    description: 'Run a read-only SQL SELECT against the portal database and get the rows back as JSON (max 500 rows, 8 second limit). Aggregate in SQL where you can.',
+    input_schema: { type: 'object', properties: { sql: { type: 'string', description: 'A single SELECT (or WITH ... SELECT) statement. No semicolon needed.' } }, required: ['sql'] },
+  },
+  {
+    name: 'list_columns',
+    description: 'List the columns and types of one table in the public schema, when the description above is not enough.',
+    input_schema: { type: 'object', properties: { table: { type: 'string' } }, required: ['table'] },
+  },
+];
+
+async function supabaseRpc(fn, args, token) {
+  const url = process.env.SUPABASE_URL.replace(/\/+$/, '') + '/rest/v1/rpc/' + fn;
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', apikey: process.env.SUPABASE_ANON_KEY, Authorization: 'Bearer ' + token },
+    body: JSON.stringify(args),
+  });
+  const text = await res.text();
+  let body; try { body = JSON.parse(text); } catch (e) { body = text; }
+  if (!res.ok) throw new Error((body && (body.message || body.error)) || ('Database refused (' + res.status + ')'));
+  return body;
+}
+
+async function runTool(name, input, token, actions) {
+  if (name === 'propose_create_job') { actions.push({ type: 'create_job', ...input }); return 'Proposed. The person will see the filled-in job form and decide. Tell them briefly what you set up.'; }
+  if (name === 'propose_job_change') { actions.push({ type: 'job_change', ...input }); return 'Proposed. The person will see a confirm card. Tell them briefly what will change once they confirm.'; }
+  if (name === 'run_query') {
+    try {
+      const rows = await supabaseRpc('ask_run_query', { p_sql: String(input.sql || '') }, token);
+      const s = JSON.stringify(rows);
+      return s.length > 60000 ? s.slice(0, 60000) + '... (truncated; aggregate more)' : s;
+    } catch (e) { return 'QUERY ERROR: ' + e.message; }
+  }
+  if (name === 'list_columns') {
+    try { return JSON.stringify(await supabaseRpc('ask_list_columns', { p_table: String(input.table || '') }, token)); }
+    catch (e) { return 'ERROR: ' + e.message; }
+  }
+  return 'Unknown tool';
+}
+
+async function callClaude(messages, system) {
+  const res = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-api-key': process.env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' },
+    body: JSON.stringify({ model: MODEL, max_tokens: 1500, system, tools: TOOLS, messages }),
+  });
+  const body = await res.json();
+  if (!res.ok) throw new Error((body.error && body.error.message) || 'Anthropic request failed (' + res.status + ')');
+  return body;
+}
+
+module.exports = async (req, res) => {
+  res.setHeader('Content-Type', 'application/json');
+  if (req.method !== 'POST') { res.status(405).end(JSON.stringify({ error: 'POST only' })); return; }
+  try {
+    const token = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+    if (!token) { res.status(401).end(JSON.stringify({ error: 'Not signed in' })); return; }
+    if (!process.env.ANTHROPIC_API_KEY) throw new Error('ANTHROPIC_API_KEY is not set on the server');
+    if (!process.env.SUPABASE_URL || !process.env.SUPABASE_ANON_KEY) throw new Error('SUPABASE_URL / SUPABASE_ANON_KEY are not set on the server');
+
+    const body = typeof req.body === 'string' ? JSON.parse(req.body || '{}') : (req.body || {});
+    const question = String(body.question || '').trim();
+    if (!question) { res.status(400).end(JSON.stringify({ error: 'No question' })); return; }
+    const history = Array.isArray(body.history) ? body.history.slice(-10) : [];
+
+    const today = new Date().toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+    const system = SYSTEM.replace('{{TODAY}}', today);
+    const messages = history
+      .filter(m => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string' && m.content.trim())
+      .map(m => ({ role: m.role, content: m.content }))
+      .concat([{ role: 'user', content: question }]);
+
+    const queries = [];
+    const actions = [];
+    let answer = '';
+    for (let i = 0; i <= MAX_TOOL_CALLS; i++) {
+      const reply = await callClaude(messages, system);
+      const toolUses = (reply.content || []).filter(c => c.type === 'tool_use');
+      const text = (reply.content || []).filter(c => c.type === 'text').map(c => c.text).join('\n').trim();
+      if (reply.stop_reason !== 'tool_use' || toolUses.length === 0) { answer = text; break; }
+      messages.push({ role: 'assistant', content: reply.content });
+      const results = [];
+      for (const tu of toolUses) {
+        const out = await runTool(tu.name, tu.input || {}, token, actions);
+        if (tu.name === 'run_query') queries.push({ sql: tu.input.sql, error: out.startsWith('QUERY ERROR') ? out : null });
+        results.push({ type: 'tool_result', tool_use_id: tu.id, content: out });
+      }
+      messages.push({ role: 'user', content: results });
+      if (i === MAX_TOOL_CALLS) answer = text || 'I ran out of steps before finding an answer. Try narrowing the question.';
+    }
+    res.status(200).end(JSON.stringify({ answer, queries, actions }));
+  } catch (e) {
+    console.error('[ask]', e);
+    res.status(500).end(JSON.stringify({ error: e.message || String(e) }));
+  }
+};
