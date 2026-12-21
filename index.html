@@ -67,6 +67,17 @@
           });
         };
         window.__twsConnectionWatchdog = { note: note, hide: hide };
+        // Any alert that still carries the raw database wording for an
+        // expired login gets the plain-English version instead.
+        var realAlert = window.alert;
+        window.alert = function (msg) {
+          try {
+            if (/row-level security|violates row level security|JWT expired/i.test(String(msg))) {
+              msg = String(msg).replace(/new row violates row-level security policy for table "?[a-z_]+"?/i, 'your login has expired \u2014 please refresh the page and try again');
+            }
+          } catch (e) {}
+          return realAlert.call(window, msg);
+        };
       })();
     </script>
     <script>
@@ -965,7 +976,7 @@ function mapWtnRowToCamel(row) { return row ? ({
 // Which build this is. Updated by hand each time the file is handed over, so
 // "is this deployed?" is answerable at a glance instead of by guesswork — the
 // service worker caches hard and a stale build looks exactly like a bug.
-const BUILD_STAMP = '2026-12-04 15:35';
+const BUILD_STAMP = '2026-12-21 14:10';
 try { window.BUILD_STAMP = BUILD_STAMP; } catch (e) { /* no window yet */ }
 
 // Several jobs and quotes can be mounted at once (minimised forms stay
@@ -6080,7 +6091,7 @@ const EWCPicker = ({ value, onChange }) => {
   );
 };
 
-const JobForm = ({ job, onClose, onSave, onMinimise, onSplit, isSplit, setJobs, jobs, onUpdateDisplay, customers, suppliers, sageProducts, user, addressSuggestions, showAddressSuggestions, setShowAddressSuggestions, handleAddressSearch, contactSuggestions, showContactSuggestions, setShowContactSuggestions, handleContactSearch, phoneSuggestions, showPhoneSuggestions, setShowPhoneSuggestions, handlePhoneSearch }) => {    
+const JobForm = ({ job: jobProp, onClose, onSave, onMinimise, onSplit, isSplit, setJobs, jobs, onUpdateDisplay, customers, suppliers, sageProducts, user, addressSuggestions, showAddressSuggestions, setShowAddressSuggestions, handleAddressSearch, contactSuggestions, showContactSuggestions, setShowContactSuggestions, handleContactSearch, phoneSuggestions, showPhoneSuggestions, setShowPhoneSuggestions, handlePhoneSearch }) => {    
  
           const [uploadFile, setUploadFile] = useState(null);
           const [jobAttachments, setJobAttachments] = useState([]);
@@ -7791,6 +7802,10 @@ if (window.refreshFullPageAttachments) {
     alert('Error uploading attachment: ' + error.message);
   }
 };
+       // A record flagged __prefill is a new job with some fields filled in
+       // (from Ask). It is not an edit: no id, and saving creates.
+       const prefill = (jobProp && jobProp.__prefill) ? jobProp : null;
+       const job = prefill ? null : jobProp;
        const [formData, setFormData] = useState(() => {
   const initialData = {
     customerName: '',
@@ -7854,6 +7869,10 @@ eventEndDate: '',
   };
   
   // If editing, merge job data but ensure lineItems is always an array
+  if (prefill) {
+    const { __prefill, ...rest } = prefill;
+    return { ...initialData, ...rest, id: undefined, lineItems: Array.isArray(rest.lineItems) ? rest.lineItems : [] };
+  }
   if (job) {
     return {
       ...initialData,
@@ -17388,9 +17407,38 @@ function notifyCreditChanged() {
 }
 window.notifyCreditChanged = notifyCreditChanged;
 
+// A refusal from row-level security almost always means the login has
+// expired and the request went in as nobody. Say that, not the database's
+// wording.
+const SESSION_EXPIRED_MSG = 'Your login has expired, so the database refused the change. Please refresh the page (or sign out and in again) and try once more.';
+const isRlsRefusal = (msg) => /row-level security|violates row level security|JWT expired|invalid JWT|PGRST301/i.test(String(msg || ''));
+
+// Before anything that writes to the database: is the login still good? A
+// lapsed token means the database refuses the write and, for a new job,
+// burns a job number on the way. Refreshes the token if it is about to
+// expire; returns false (after telling the person) when it cannot.
+async function ensureFreshSession() {
+  try {
+    const { data } = await window.supabase.auth.getSession();
+    const session = data && data.session;
+    if (!session) { alert(SESSION_EXPIRED_MSG); return false; }
+    const expiresIn = (session.expires_at || 0) * 1000 - Date.now();
+    if (expiresIn < 2 * 60 * 1000) {
+      const { data: r, error } = await window.supabase.auth.refreshSession();
+      if (error || !r || !r.session) { alert(SESSION_EXPIRED_MSG); return false; }
+    }
+    return true;
+  } catch (e) {
+    console.warn('[session] could not check the login:', e);
+    return true; // do not block on a check that itself failed
+  }
+}
+window.ensureFreshSession = ensureFreshSession;
+
 function describeError(e) {
   if (!e) return 'Unknown error';
-  if (typeof e === 'string') return e;
+  if (typeof e === 'string') return isRlsRefusal(e) ? SESSION_EXPIRED_MSG : e;
+  if (isRlsRefusal(e.message) || isRlsRefusal(e.details) || e.code === 'PGRST301') return SESSION_EXPIRED_MSG;
   const parts = [e.message, e.details, e.hint].filter(Boolean);
   if (e.code) parts.push('(code ' + e.code + ')');
   if (parts.length > 0) return parts.join(' \u2014 ');
@@ -17904,6 +17952,217 @@ const CreditApplicationForm = ({ token }) => {
 };
 
 window.CreditApplicationForm = CreditApplicationForm;
+
+// ── Ask ──────────────────────────────────────────────────────────────────
+// A question box that answers from the database. The browser sends the
+// question and the user's token to /api/ask; the server runs Claude with a
+// read-only query tool and sends back the answer and the queries it ran.
+// Read-only for now: it cannot create or change anything.
+const askRenderMarkdown = (text) => {
+  // Enough markdown for answers: tables, bold, bullet lists, line breaks.
+  const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const inline = (s) => esc(s).replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>').replace(/`(.+?)`/g, '<code class="bg-gray-100 px-1 rounded">$1</code>');
+  const lines = String(text || '').split('\n');
+  let html = '', i = 0;
+  while (i < lines.length) {
+    const L = lines[i];
+    if (/^\s*\|/.test(L) && i + 1 < lines.length && /^\s*\|?\s*:?-{2,}/.test(lines[i + 1])) {
+      const cells = (row) => row.replace(/^\s*\||\|\s*$/g, '').split('|').map(c => inline(c.trim()));
+      let t = '<table class="tws-ask-table"><thead><tr>' + cells(L).map(c => '<th>' + c + '</th>').join('') + '</tr></thead><tbody>';
+      i += 2;
+      while (i < lines.length && /^\s*\|/.test(lines[i])) { t += '<tr>' + cells(lines[i]).map(c => '<td>' + c + '</td>').join('') + '</tr>'; i++; }
+      html += t + '</tbody></table>'; continue;
+    }
+    if (/^\s*[-*] /.test(L)) {
+      let u = '<ul class="list-disc pl-5 my-1">';
+      while (i < lines.length && /^\s*[-*] /.test(lines[i])) { u += '<li>' + inline(lines[i].replace(/^\s*[-*] /, '')) + '</li>'; i++; }
+      html += u + '</ul>'; continue;
+    }
+    if (/^#{1,3} /.test(L)) { html += '<p class="font-semibold mt-2">' + inline(L.replace(/^#+ /, '')) + '</p>'; i++; continue; }
+    if (L.trim() === '') { html += '<div class="h-2"></div>'; i++; continue; }
+    html += '<p>' + inline(L) + '</p>'; i++;
+  }
+  return html;
+};
+
+const AskPanel = ({ user, onClose }) => {
+  const [messages, setMessages] = React.useState(() => {
+    try { const saved = sessionStorage.getItem('tws-ask-thread'); if (saved) return JSON.parse(saved); } catch (e) {}
+    return [];
+  });
+  const [input, setInput] = React.useState('');
+  const [busy, setBusy] = React.useState(false);
+  const [listening, setListening] = React.useState(false);
+  const bottomRef = React.useRef(null);
+  const recRef = React.useRef(null);
+  const inputRef = React.useRef(null);
+  const SR = (typeof window !== 'undefined') && (window.SpeechRecognition || window.webkitSpeechRecognition);
+
+  React.useEffect(() => { try { sessionStorage.setItem('tws-ask-thread', JSON.stringify(messages.slice(-20))); } catch (e) {} }, [messages]);
+  React.useEffect(() => { try { if (bottomRef.current && bottomRef.current.scrollIntoView) bottomRef.current.scrollIntoView({ block: 'end' }); } catch (e) {} }, [messages, busy]);
+  React.useEffect(() => { if (inputRef.current) inputRef.current.focus(); }, []);
+
+  const ask = async (q) => {
+    const question = String(q || input).trim();
+    if (!question || busy) return;
+    setInput('');
+    const history = messages.filter(m => !m.error).map(m => ({ role: m.role, content: m.content }));
+    setMessages(prev => prev.concat([{ role: 'user', content: question }]));
+    setBusy(true);
+    try {
+      const { data } = await window.supabase.auth.getSession();
+      const token = data && data.session && data.session.access_token;
+      if (!token) throw new Error('Your login has expired — please refresh the page and sign in again.');
+      const res = await fetch('/api/ask', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+        body: JSON.stringify({ question, history }),
+      });
+      const result = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(result.error || ('Request failed (' + res.status + ')'));
+      const actions = Array.isArray(result.actions) ? result.actions : [];
+      // A proposed job opens the real form, filled in, straight away.
+      actions.filter(a => a.type === 'create_job').forEach(a => { try { if (window.twsOpenNewJobPrefilled) window.twsOpenNewJobPrefilled(a); } catch (e) { console.warn('[ask] could not open the job form', e); } });
+      setMessages(prev => prev.concat([{ role: 'assistant', content: result.answer || '(no answer)', queries: result.queries || [], actions: actions.map(a => ({ ...a, state: a.type === 'create_job' ? 'opened' : 'pending' })) }]));
+    } catch (e) {
+      setMessages(prev => prev.concat([{ role: 'assistant', content: 'Could not answer: ' + (e.message || e), error: true }]));
+    } finally { setBusy(false); }
+  };
+
+  const toggleMic = () => {
+    if (!SR) { alert('Voice input is not available in this browser. On iPhone, use the microphone key on the keyboard instead.'); return; }
+    if (listening) { try { recRef.current && recRef.current.stop(); } catch (e) {} setListening(false); return; }
+    const rec = new SR();
+    rec.lang = 'en-GB'; rec.interimResults = true; rec.continuous = false;
+    let finalText = '';
+    rec.onresult = (ev) => {
+      let interim = '';
+      for (let i = ev.resultIndex; i < ev.results.length; i++) {
+        const t = ev.results[i][0].transcript;
+        if (ev.results[i].isFinal) finalText += t; else interim += t;
+      }
+      setInput((finalText + interim).trim());
+    };
+    rec.onend = () => { setListening(false); if (finalText.trim()) ask(finalText); };
+    rec.onerror = () => setListening(false);
+    recRef.current = rec; setListening(true);
+    try { rec.start(); } catch (e) { setListening(false); }
+  };
+
+  const setActionState = (mi, ai, state, note) => setMessages(prev => prev.map((m, i) => i !== mi ? m : { ...m, actions: m.actions.map((a, j) => j !== ai ? a : { ...a, state, note }) }));
+  const confirmAction = async (mi, ai, a) => {
+    setActionState(mi, ai, 'working');
+    try {
+      const patch = await window.twsApplyJobChange(a);
+      setActionState(mi, ai, 'done', Object.keys(patch).filter(k => k !== 'updated_at').join(', ') + ' updated');
+    } catch (e) { setActionState(mi, ai, 'failed', describeError(e)); }
+  };
+  const speak = (text) => {
+    try {
+      if (!window.speechSynthesis) return;
+      window.speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(String(text).replace(/\|/g, ', ').replace(/[*#`_]/g, ''));
+      u.lang = 'en-GB'; window.speechSynthesis.speak(u);
+    } catch (e) {}
+  };
+  const describeChanges = (c) => Object.entries(c || {}).map(([k, v]) => {
+    const names = { is_completed: 'Completed', is_cancelled: 'Cancelled', customer_po: 'PO', job_date: 'Date', collection_date: 'Collection date', supplier_name: 'Supplier', haulier_name: 'Haulier', site_address1: 'Site address', site_postcode: 'Site postcode', quantity: 'Quantity', status: 'Status', notes_append: 'Add note' };
+    return (names[k] || k) + ': ' + (typeof v === 'boolean' ? (v ? 'yes' : 'no') : v);
+  });
+
+  const examples = [
+    'How much Type 1 has CV21 had since 1 October?',
+    'What has Smalldene done for us this month?',
+    "Which jobs this week don't have a PO?",
+    'Margin on Costain this quarter',
+    'Mark 2908 complete',
+  ];
+
+  return (
+    <div className="fixed inset-0 z-50 flex justify-end">
+      <div className="absolute inset-0 bg-black bg-opacity-30" onClick={onClose} />
+      <div className="tws-ask relative bg-white w-full sm:max-w-xl h-full shadow-2xl flex flex-col">
+        <style>{`.tws-ask-table{border-collapse:collapse;margin:6px 0;font-size:13px}.tws-ask-table th,.tws-ask-table td{border:1px solid #e5e7eb;padding:4px 8px;text-align:left}.tws-ask-table th{background:#f3f4f6;font-weight:600}`}</style>
+        <div className="px-4 py-3 border-b border-gray-200 flex items-center justify-between">
+          <div>
+            <h3 className="font-semibold text-gray-900">Ask</h3>
+            <p className="text-xs text-gray-500">Answers from the live data. Can set up jobs and changes — nothing happens until you confirm.</p>
+          </div>
+          <div className="flex items-center gap-2">
+            {messages.length > 0 && <button type="button" onClick={() => setMessages([])} className="text-xs text-gray-500 hover:text-gray-800">Clear</button>}
+            <button type="button" onClick={onClose} className="text-gray-400 hover:text-gray-600"><X size={20} /></button>
+          </div>
+        </div>
+        <div className="flex-1 overflow-y-auto px-4 py-3 space-y-3">
+          {messages.length === 0 && (
+            <div className="text-sm text-gray-600 space-y-2">
+              <p>Ask anything in the system, or tell it what to do: "make a muck away job for Costain at Rugby, 6 loads Thursday with Smalldene", "put PO 4500093 on 2891", "mark 2908 complete".</p>
+              <div className="flex flex-wrap gap-2">
+                {examples.map(ex => <button key={ex} type="button" onClick={() => ask(ex)} className="tws-ask-example text-xs px-2.5 py-1.5 bg-gray-100 hover:bg-gray-200 rounded-full text-gray-700">{ex}</button>)}
+              </div>
+            </div>
+          )}
+          {messages.map((m, i) => (
+            <div key={i} className={'flex ' + (m.role === 'user' ? 'justify-end' : 'justify-start')}>
+              <div className={'max-w-[92%] rounded-2xl px-3.5 py-2.5 text-sm ' + (m.role === 'user' ? 'bg-green-700 text-white' : (m.error ? 'bg-red-50 text-red-800 border border-red-200' : 'bg-gray-100 text-gray-900'))}>
+                {m.role === 'user' ? <p>{m.content}</p> : <div className="tws-ask-answer space-y-1" dangerouslySetInnerHTML={{ __html: askRenderMarkdown(m.content) }} />}
+                {m.actions && m.actions.map((a, ai) => (
+                  <div key={ai} className={'tws-ask-action mt-2 rounded-lg border p-2.5 text-xs ' + (a.state === 'done' ? 'bg-green-50 border-green-200' : a.state === 'failed' ? 'bg-red-50 border-red-200' : 'bg-amber-50 border-amber-200')}>
+                    <div className="font-semibold text-gray-900 text-sm">{a.summary || (a.type === 'create_job' ? 'New job' : 'Change ' + a.job_number)}</div>
+                    {a.type === 'create_job' ? (
+                      <div className="mt-1 text-gray-700">
+                        <p>{a.customer_name} · {a.job_type} · {a.job_date}{a.site_postcode ? ' · ' + a.site_postcode : ''}{a.supplier_name ? ' · ' + a.supplier_name : ''}</p>
+                        <ul className="list-disc pl-4 mt-1">{(a.lines || []).map((l, k) => <li key={k}>{l.quantity} {l.unit || ''} {l.product_name}{l.customer_price ? ' @ £' + l.customer_price : ''}</li>)}</ul>
+                        <p className="mt-1.5 text-amber-800">The job form is open with this filled in — check it and press <strong>Create Job</strong>. Nothing is saved until you do.</p>
+                        <button type="button" onClick={() => window.twsOpenNewJobPrefilled && window.twsOpenNewJobPrefilled(a)} className="mt-1.5 px-2.5 py-1 bg-white border border-amber-300 rounded text-amber-900">Open the form again</button>
+                      </div>
+                    ) : (
+                      <div className="mt-1 text-gray-700">
+                        <ul className="list-disc pl-4">{describeChanges(a.changes).map((t, k) => <li key={k}>{t}</li>)}</ul>
+                        {a.state === 'pending' && (
+                          <div className="mt-2 flex gap-2">
+                            <button type="button" onClick={() => confirmAction(i, ai, a)} className="tws-ask-confirm px-3 py-1.5 bg-green-700 text-white rounded font-medium">Confirm</button>
+                            <button type="button" onClick={() => setActionState(i, ai, 'declined')} className="px-3 py-1.5 bg-white border border-gray-300 rounded">Not now</button>
+                          </div>
+                        )}
+                        {a.state === 'working' && <p className="mt-1.5 text-gray-500">Applying…</p>}
+                        {a.state === 'done' && <p className="mt-1.5 text-green-800">Done — {a.note}.</p>}
+                        {a.state === 'failed' && <p className="mt-1.5 text-red-700">Could not apply: {a.note}</p>}
+                        {a.state === 'declined' && <p className="mt-1.5 text-gray-500">Not applied.</p>}
+                      </div>
+                    )}
+                  </div>
+                ))}
+                {m.role === 'assistant' && !m.error && window.speechSynthesis && (
+                  <button type="button" onClick={() => speak(m.content)} title="Read this out" className="tws-ask-speak mt-1.5 text-xs text-gray-500 hover:text-gray-800">🔊 Read out</button>
+                )}
+                {m.queries && m.queries.length > 0 && (
+                  <details className="mt-2 text-xs text-gray-500">
+                    <summary className="cursor-pointer">How it worked this out ({m.queries.length} quer{m.queries.length === 1 ? 'y' : 'ies'})</summary>
+                    {m.queries.map((q, j) => <pre key={j} className={'mt-1 whitespace-pre-wrap break-words bg-white border rounded p-2 ' + (q.error ? 'border-red-200 text-red-700' : 'border-gray-200')}>{q.sql}{q.error ? '\n' + q.error : ''}</pre>)}
+                  </details>
+                )}
+              </div>
+            </div>
+          ))}
+          {busy && <div className="flex justify-start"><div className="bg-gray-100 rounded-2xl px-3.5 py-2.5 text-sm text-gray-500">Looking that up…</div></div>}
+          <div ref={bottomRef} />
+        </div>
+        <form className="px-3 py-3 border-t border-gray-200 flex items-end gap-2" onSubmit={(e) => { e.preventDefault(); ask(); }}>
+          <textarea ref={inputRef} value={input} onChange={e => setInput(e.target.value)} rows={2} placeholder={listening ? 'Listening…' : 'Ask a question'}
+            onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); ask(); } }}
+            className="tws-ask-input flex-1 px-3 py-2 border border-gray-300 rounded-xl text-sm resize-none" />
+          <button type="button" onClick={toggleMic} title={listening ? 'Stop' : 'Speak your question'}
+            className={'tws-ask-mic w-10 h-10 rounded-full flex items-center justify-center ' + (listening ? 'bg-red-600 text-white animate-pulse' : 'bg-gray-100 text-gray-700 hover:bg-gray-200')}>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
+          </button>
+          <button type="submit" disabled={busy || !input.trim()} className="tws-ask-send px-4 h-10 bg-green-700 text-white rounded-xl text-sm font-medium disabled:opacity-50">Ask</button>
+        </form>
+      </div>
+    </div>
+  );
+};
+window.AskPanel = AskPanel;
 
 // The supplier account form as a PDF, filed against the supplier when the
 // details are put onto the record. Same letterhead and layout as the credit
@@ -19622,7 +19881,12 @@ const handleCreateInvoice = async (jobToInvoice) => {
   ? jobToInvoice.lineItems.map(item => {
       // Sage refuses a line with no description ("This field is required"),
       // so fall back through everything that names the line before giving up.
-      const clean = (v) => String(v || '').replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+      // Sage strips anything that looks like an HTML tag, so "<5% solids"
+      // comes out empty on its side and it reports the description missing.
+      const clean = (v) => String(v || '')
+        .replace(/<\s*=\s*/g, 'up to ').replace(/>\s*=\s*/g, 'at least ')
+        .replace(/</g, 'under ').replace(/>/g, 'over ').replace(/&/g, 'and')
+        .replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
       const desc = clean(item.description) || clean(item.product_name || item.productName || item.name || item.sage_product_name)
         || (jobToInvoice.jobType ? jobToInvoice.jobType + ' service' : 'Service');
       // Money to Sage as numbers rounded to 2dp: 507.24 x 94.70 x 0.2 gives
@@ -28510,6 +28774,7 @@ useEffect(() => {
 }, []);
           const { user, logout, hasPermission } = useAuth();
           const [activeTab, setActiveTab] = useState('jobs');
+          const [showAsk, setShowAsk] = useState(false);
 
           // Opening the supplier map from inside a job. The job form is a
           // screen in front of this one, so it has to close itself first and
@@ -28556,6 +28821,47 @@ const setShowFullPageJob = (v) => {
   setMainJobView(v);
 };
 // Lets the dashboard lists open a job.
+// Ask: open a new job form with Claude's proposal filled in.
+window.twsOpenNewJobPrefilled = (a) => {
+  const lines = (a.lines || []).map((l, i) => ({
+    id: 'ask-' + Date.now() + '-' + i,
+    product_name: l.product_name || '', description: l.description || l.product_name || '',
+    quantity: Number(l.quantity) || 1, unit: l.unit || 'each',
+    customer_price: Number(l.customer_price) || 0, unit_price: Number(l.unit_price) || 0,
+    supplier_name: l.supplier_name || a.supplier_name || '', ewc_code: l.ewc_code || '', code: '',
+  }));
+  const supplierNames = Array.from(new Set(lines.map(l => l.supplier_name).filter(Boolean)));
+  openFormWin('job', {
+    __prefill: true,
+    customerName: a.customer_name || '', jobType: a.job_type || 'Skip Hire', jobDate: a.job_date || new Date().toISOString().slice(0, 10),
+    siteAddress1: a.site_address1 || '', siteCity: a.site_city || '', sitePostcode: a.site_postcode || '',
+    supplierName: supplierNames.length > 1 ? MULTIPLE_SUPPLIERS : (supplierNames[0] || a.supplier_name || ''),
+    customerPO: a.customer_po || '', notes: a.notes || '',
+    lineItems: lines, quantity: lines.reduce((t, l) => t + (Number(l.quantity) || 0), 0) || 1, unit: (lines[0] && lines[0].unit) || 'each',
+  });
+};
+// Ask: apply a confirmed change to a job.
+window.twsApplyJobChange = async (a) => {
+  const num = String(a.job_number || '').trim();
+  const { data: row, error: fErr } = await window.supabase.from('jobs').select('id, job_number, notes, status, is_completed, is_cancelled').eq('job_number', num).maybeSingle();
+  if (fErr) throw fErr;
+  if (!row) throw new Error('Job ' + num + ' was not found.');
+  const c = a.changes || {};
+  const patch = {};
+  for (const k of ['customer_po', 'job_date', 'collection_date', 'supplier_name', 'haulier_name', 'site_address1', 'site_postcode', 'quantity', 'status']) if (c[k] !== undefined && c[k] !== null && c[k] !== '') patch[k] = c[k];
+  if (c.is_completed === true) { patch.is_completed = true; patch.status = 'COMPLETED'; }
+  if (c.is_completed === false) { patch.is_completed = false; if (!c.status) patch.status = 'CONFIRMED'; }
+  if (c.is_cancelled === true) { patch.is_cancelled = true; patch.status = 'CANCELLED'; }
+  if (c.is_cancelled === false) { patch.is_cancelled = false; if (!c.status) patch.status = 'CONFIRMED'; }
+  if (c.notes_append) patch.notes = ((row.notes || '').trim() + (row.notes ? '\n' : '') + String(c.notes_append).trim());
+  if (Object.keys(patch).length === 0) throw new Error('Nothing to change.');
+  patch.updated_at = new Date().toISOString();
+  const { error } = await window.supabase.from('jobs').update(patch).eq('id', row.id);
+  if (error) throw error;
+  logAudit(user, 'ask_job_change', 'job', row.id, num, { changes: patch, summary: a.summary });
+  if (window.loadJobsFromSupabase) setTimeout(() => window.loadJobsFromSupabase(), 300);
+  return patch;
+};
 window.twsOpenJobByNumber = (num) => {
   const found = (jobs || []).find(j => j.jobNumber === num);
   if (found) setShowFullPageJob(found);
@@ -29529,7 +29835,27 @@ const fetchAllRowsFromTable = async (tableName, { orderColumn = 'created_at', as
     if (additionalFilters) query = additionalFilters(query);
     if (orderColumn) query = query.order(orderColumn, { ascending });
     query = query.range(from, to);
-    const { data: pageData, error: pageError } = await query;
+    // On a weak phone signal one page of a big table (jobs is three pages)
+    // can drop; before this that lost the whole list. Try each page up to
+    // three times, with a pause, before giving up.
+    let pageData = null, pageError = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const res = await Promise.race([
+          query,
+          new Promise((_, rej) => setTimeout(() => rej(new Error('timed out after 25s')), 25000)),
+        ]);
+        pageData = res.data; pageError = res.error;
+      } catch (e) { pageError = e; }
+      if (!pageError) break;
+      console.warn('[' + tableName + '] page ' + (page + 1) + ' failed (attempt ' + (attempt + 1) + '): ' + (pageError.message || pageError));
+      await new Promise(r => setTimeout(r, 1500 * (attempt + 1)));
+      // A fresh query object: the one above may already have settled.
+      query = window.supabase.from(tableName).select('*');
+      if (additionalFilters) query = additionalFilters(query);
+      if (orderColumn) query = query.order(orderColumn, { ascending });
+      query = query.range(from, to);
+    }
     if (pageError) throw pageError;
     if (!pageData || pageData.length === 0) break;
     collected = collected.concat(pageData);
@@ -29702,6 +30028,10 @@ collectionDate: job.collection_date,
       }
     } catch (error) {
       console.error('Error loading jobs:', error);
+      // Say so on screen rather than quietly showing an empty list.
+      try {
+        if (window.__twsConnectionWatchdog) { window.__twsConnectionWatchdog.note(window.location.origin + '/jobs'); window.__twsConnectionWatchdog.note(window.location.origin + '/jobs'); }
+      } catch (e) {}
     }
   };
   // Add refresh function for duplicating jobs
@@ -30719,7 +31049,7 @@ const setShowFullPageQuote = (v) => {
           const viewKind = (ref) => ref.indexOf('jobView') === 0 ? 'jobView' : 'quoteView';
 
           const openFormWin = (kind, record) => {
-            const rid = record && record.id;
+            const rid = record && !record.__prefill && record.id;
             const hit = rid ? formWinsRef.current.find(w => w.kind === kind && w.record && w.record.id === rid) : null;
             if (hit) {
               // Already being edited (probably minimised). Bring that one
@@ -30878,6 +31208,7 @@ const setShowFullPageQuote = (v) => {
   // record the job elsewhere (a quote conversion) can tell.
   if (isSubmitting || window._addingJob) return false;
   window._addingJob = true;
+  if (!(await ensureFreshSession())) { window._addingJob = false; return false; }
   setIsSubmitting(true);
   
   try {
@@ -31640,7 +31971,7 @@ collection_date: updatedJob.collectionDate || null,
       (ewcCarriedTo > 0 ? '\n\nEWC code copied to ' + ewcCarriedTo + ' later job' + (ewcCarriedTo === 1 ? '' : 's') + ' on this schedule that had none.' : ''));
   } catch (error) {
     console.error('Error updating job:', error);
-    alert('Error updating job: ' + error.message);
+    alert('Error updating job: ' + describeError(error));
   }
 };
 const handleCompleteJob = async (job, sendChoice) => {
@@ -32700,7 +33031,7 @@ const formattedJobs = updatedJobs.map(job => ({
         
     } catch (error) {
         console.error('Error duplicating job:', error);
-        alert('Error duplicating job: ' + error.message);
+        alert('Error duplicating job: ' + describeError(error));
     }
 };
 // fix32p — debounce on-keystroke Supabase lookups for address / contact /
@@ -33879,6 +34210,12 @@ const CollectionCalendarModal = () => {
       </div>
       
       <div className="flex items-center space-x-2 sm:space-x-4">
+        <button type="button" onClick={() => setShowAsk(true)} title="Ask a question about anything in the system"
+          className="tws-ask-btn flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-green-50 text-green-800 border border-green-200 hover:bg-green-100 text-sm font-medium">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>
+          Ask
+        </button>
+        {showAsk && <AskPanel user={user} onClose={() => setShowAsk(false)} />}
         <div className="hidden sm:flex items-center space-x-2">
           <div className="w-2 h-2 bg-green-400 rounded-full animate-pulse"></div>
           <span className="text-sm text-gray-600">Live</span>
@@ -34381,7 +34718,7 @@ onClick={() => {
             onSplit={() => toggleSplit(w.key)}
             isSplit={!!paneSide(w.key)}
             onSave={(jobData) => {
-              if (w.record) {
+              if (w.record && !w.record.__prefill) {
                 handleUpdateJob(jobData, w.key);
               } else {
                 handleAddJob(jobData, w.key);
