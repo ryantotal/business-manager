@@ -8,9 +8,9 @@
 //
 // Env vars (Vercel): ANTHROPIC_API_KEY (already set for ai-draft),
 // SUPABASE_URL and SUPABASE_ANON_KEY (the same public values the page uses),
-// optional ANTHROPIC_MODEL.
+// optional ANTHROPIC_MODEL (same default as ai-draft.js).
 
-const MODEL = process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-5';
+const MODEL = process.env.ANTHROPIC_MODEL || 'claude-sonnet-4-6';
 const MAX_TOOL_CALLS = 8;
 
 const SYSTEM = `You are the assistant inside the Total Waste Services staff portal (a UK waste broker: skips, grab hire, muck away, aggregates, haulage). Staff ask you questions about the business and you answer from the database, never from memory.
@@ -36,6 +36,8 @@ quotes — id, quote_number ('QT-2026-0181'), customer_name, job_type, status (P
 wtns — waste transfer notes, one per job line: job_id (uuid), line_item_index, list_of_waste_code (EWC), waste_description, quantity, transfer_date, portal_visible, sent_at.
 supplier_applications, credit_applications — onboarding forms (reference, status, submitted_at, form_data json).
 audit_log — created_at, user_email, action, entity, entity_label, details.
+
+Some people are not allowed to see everything. If a query comes back with "not allowed for your account", say plainly that their account cannot see that and do not try another way round it.
 
 Match names loosely (ilike with %) — people type 'costain' for 'Costain Group PLC', 'cv21' for a postcode starting CV21. For "a site" use site_postcode ilike 'CV21%' or site_address1 ilike. Exclude cancelled jobs from totals unless asked. Prefer job_date for "when". Keep result sets small: aggregate in SQL, do not pull thousands of rows.`;
 
@@ -122,7 +124,7 @@ async function callClaude(messages, system) {
   return body;
 }
 
-module.exports = async (req, res) => {
+export default async function handler(req, res) {
   res.setHeader('Content-Type', 'application/json');
   if (req.method !== 'POST') { res.status(405).end(JSON.stringify({ error: 'POST only' })); return; }
   try {
@@ -166,4 +168,4 @@ module.exports = async (req, res) => {
     console.error('[ask]', e);
     res.status(500).end(JSON.stringify({ error: e.message || String(e) }));
   }
-};
+}
