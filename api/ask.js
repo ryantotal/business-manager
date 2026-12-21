@@ -29,7 +29,7 @@ Rules:
 The data (Postgres, schema public):
 
 jobs — one row per job. Key columns: id (uuid), job_number (text, e.g. 'TWS-2891'), job_date (date; the main date), collection_date, created_at, customer_name (text, the customer's name as on customers.name), supplier_name (text; 'Multiple' when lines go to different suppliers — use the line's supplier then), haulier_name, job_type ('Skip Hire','Grab Hire','Muck Away','Aggregates','Concrete','Hazardous Waste','Other'...), status (text: CONFIRMED, COMPLETED, CANCELLED, PENDING...), is_completed (bool), is_cancelled (bool), customer_po, site_address1, site_city, site_postcode, quantity (numeric), unit, weight, customer_unit_price, supplier_unit_price, job_value (customer total ex VAT), gross_profit, profit_margin, invoice_number, invoice_status, purchase_invoice_received (bool), is_recurring (bool; the template of a schedule), parent_job_id (text; the template's id for jobs created by a schedule), hazardous_waste (bool), notes.
-  line_items — jsonb column that usually holds a JSON *string*. Parse with: jsonb_array_elements(case when jsonb_typeof(line_items)='string' then (line_items #>> '{}')::jsonb else line_items end) AS l. Each line has: product_name (e.g. 'Type 1', '8yard Skip', 'Tipper Brick'), description, quantity, unit, customer_price (per unit, ex VAT), unit_price (supplier cost per unit), supplier_name, ewc_code, code. Product questions ("how much Type 1") are answered from the lines, matching product_name OR description case-insensitively (ilike '%type 1%'), summing (l->>'quantity')::numeric with the unit.
+  line_items — jsonb column that usually holds a JSON *string*. Parse with: jsonb_array_elements(case when jsonb_typeof(line_items)='string' then (line_items #>> '{}')::jsonb else line_items end) AS l. Each line has: product_name (e.g. 'Type 1', '8yard Skip', 'Tipper Brick'), description, quantity, unit, customer_price (per unit charged to the customer, ex VAT), supplier_price (per unit COST paid to the supplier — this is the cost field; unit_price is a legacy field that is often 0 and must not be used for cost), supplier_name, ewc_code, code. Line cost = quantity x supplier_price; line revenue = quantity x customer_price. Before reporting a figure as zero or missing, check which fields are actually populated on those lines. Product questions ("how much Type 1") are answered from the lines, matching product_name OR description case-insensitively (ilike '%type 1%'), summing (l->>'quantity')::numeric with the unit.
 customers — id, name, email, phone, address, postcode, credit_limit, credit_days, sage_id.
 suppliers — id, name, email, phone, address, postcode, waste_carrier_license, environmental_permit, insurance_expiry, waste_carrier_expiry, primary_services (json text), service_areas (json text), site_addresses (json text of tipping sites).
 quotes — id, quote_number ('QT-2026-0181'), customer_name, job_type, status (PENDING, SENT, ACCEPTED, CONVERTED, REJECTED), total, created_at, valid_until, job_reference (job it became), line_items (same shape as jobs).
@@ -43,6 +43,11 @@ Match names loosely (ilike with %) — people type 'costain' for 'Costain Group 
 
 const TOOLS = [
   {
+    name: 'remember',
+    description: 'Save a short standing note about the data or how the business works, for every future conversation and every user (e.g. a correction the person has given you, or what a product name means). Use only when the person tells you to remember something or corrects a fact about the data. Keep it to one or two sentences.',
+    input_schema: { type: 'object', properties: { note: { type: 'string' } }, required: ['note'] },
+  },
+  {
     name: 'propose_create_job',
     description: 'Propose a new job. The person sees a pre-filled job form and decides whether to create it. Fill in everything you can from previous jobs for this customer; leave a field out if unknown.',
     input_schema: { type: 'object', properties: {
@@ -54,7 +59,7 @@ const TOOLS = [
       customer_po: { type: 'string' }, notes: { type: 'string' },
       lines: { type: 'array', items: { type: 'object', properties: {
         product_name: { type: 'string' }, description: { type: 'string' }, quantity: { type: 'number' }, unit: { type: 'string', description: 'tonnes, loads, each, skip, days...' },
-        customer_price: { type: 'number', description: 'Per unit charged to the customer, ex VAT' }, unit_price: { type: 'number', description: 'Per unit paid to the supplier' }, supplier_name: { type: 'string' }, ewc_code: { type: 'string' } }, required: ['product_name', 'quantity'] } },
+        customer_price: { type: 'number', description: 'Per unit charged to the customer, ex VAT' }, supplier_price: { type: 'number', description: 'Per unit cost paid to the supplier' }, supplier_name: { type: 'string' }, ewc_code: { type: 'string' } }, required: ['product_name', 'quantity'] } },
       summary: { type: 'string', description: 'One line describing the job for the person' },
     }, required: ['customer_name', 'job_type', 'job_date', 'lines', 'summary'] },
   },
@@ -97,6 +102,10 @@ async function supabaseRpc(fn, args, token) {
 }
 
 async function runTool(name, input, token, actions) {
+  if (name === 'remember') {
+    try { await supabaseRpc('ask_remember', { p_note: String(input.note || '').slice(0, 500) }, token); return 'Saved. It will be in your notes for every conversation from now on.'; }
+    catch (e) { return 'Could not save that note: ' + e.message; }
+  }
   if (name === 'propose_create_job') { actions.push({ type: 'create_job', ...input }); return 'Proposed. The person will see the filled-in job form and decide. Tell them briefly what you set up.'; }
   if (name === 'propose_job_change') { actions.push({ type: 'job_change', ...input }); return 'Proposed. The person will see a confirm card. Tell them briefly what will change once they confirm.'; }
   if (name === 'run_query') {
@@ -139,7 +148,12 @@ export default async function handler(req, res) {
     const history = Array.isArray(body.history) ? body.history.slice(-10) : [];
 
     const today = new Date().toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
-    const system = SYSTEM.replace('{{TODAY}}', today);
+    let notes = '';
+    try {
+      const rows = await supabaseRpc('ask_notes', {}, token);
+      if (Array.isArray(rows) && rows.length) notes = '\n\nStanding notes from the team (treat as fact, newest last):\n' + rows.map(r => '- ' + r.note + (r.created_by ? ' (' + r.created_by + ')' : '')).join('\n');
+    } catch (e) { /* notes table not there yet */ }
+    const system = SYSTEM.replace('{{TODAY}}', today) + notes;
     const messages = history
       .filter(m => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string' && m.content.trim())
       .map(m => ({ role: m.role, content: m.content }))
